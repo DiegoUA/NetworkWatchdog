@@ -3,6 +3,7 @@
 Last updated: 2026-11-03
 Publisher: Maksym Polishchuk (GitHub: DiegoUA)
 Contact: https://github.com/DiegoUA/NetworkWatchdog/issues
+Public web copy: https://networkwatchdog.polishchuk.in.ua/privacy/
 
 Network Watchdog is a Windows service with a tray dashboard. It watches how many network sockets each process on your PC holds open, and can restart or end a process that leaks sockets.
 
@@ -41,4 +42,4 @@ The app is a system utility and is not directed at children.
 
 ## Changes
 
-Changes to this policy are published in this repository, with the date above updated.
+Changes to this policy are published in the Network Watchdog repository and on this page, with the date above updated.
