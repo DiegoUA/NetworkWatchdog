@@ -1782,6 +1782,36 @@ namespace NetworkWatchdogService
             "secure system", "memory compression"
         };
 
+        // H26: the memory dump (only the dump, the rest of the case is still created) is withheld for these
+        // processes, in every mode including Full, for automatic and manual captures: browsers and password
+        // managers hold cookies, tokens and vault data. Extra names come from Evidence.ExtraDumpDenyNames.
+        private static readonly HashSet<string> PrivacySensitiveNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "msedge", "firefox", "brave", "opera", "vivaldi",
+            "KeePass", "KeePassXC", "1Password", "Bitwarden", "LastPass", "Dashlane", "Enpass", "NordPass", "RoboForm"
+        };
+
+        private bool IsPrivacySensitiveProcess(string cleanName)
+        {
+            if (PrivacySensitiveNames.Contains(cleanName)) return true;
+            var extra = _config.Evidence.ExtraDumpDenyNames;
+            if (extra == null) return false;
+            foreach (var n in extra)
+            {
+                if (string.IsNullOrWhiteSpace(n)) continue;
+                if (string.Equals(Path.GetFileNameWithoutExtension(n.Trim()), cleanName, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static string? NormalizeDumpMode(string? mode)
+        {
+            if (string.Equals(mode, "Full", StringComparison.OrdinalIgnoreCase)) return "Full";
+            if (string.Equals(mode, "Standard", StringComparison.OrdinalIgnoreCase)) return "Standard";
+            if (string.Equals(mode, "None", StringComparison.OrdinalIgnoreCase)) return "None";
+            return null;
+        }
+
         private async Task RestartLeakingServiceAsync(string fallbackServiceName, int processId, int socketCount, DateTime expectedStartTime, int thresholdAtBreach)
         {
             try
@@ -2091,7 +2121,8 @@ namespace NetworkWatchdogService
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         private async Task<PendingEvidenceCase?> CaptureEvidenceAsync(
             int pid, string processName, string? serviceName, string? exePath, string trigger,
-            int connections, int threshold, List<string> relatedDescriptions, TimeSpan budget)
+            int connections, int threshold, List<string> relatedDescriptions, TimeSpan budget,
+            string? dumpModeOverride = null)
         {
             try
             {
@@ -2111,6 +2142,18 @@ namespace NetworkWatchdogService
                 try
                 {
                     var history = await ReadMitigationHistoryAsync(200, CancellationToken.None);
+
+                    // Dump mode: the caller's choice (validated), else the configured one, else Standard.
+                    // A privacy-sensitive process never gets a dump, whatever the mode.
+                    string effectiveMode = NormalizeDumpMode(dumpModeOverride) ?? NormalizeDumpMode(_config.Evidence.DumpMode) ?? "Standard";
+                    bool dumpWithheld = effectiveMode != "None"
+                        && IsPrivacySensitiveProcess(Path.GetFileNameWithoutExtension(processName));
+                    if (dumpWithheld)
+                    {
+                        effectiveMode = "None";
+                        _logger.LogWarning("Memory dump withheld for {name} (PID {pid}): privacy-sensitive process. The rest of the evidence case is still created.", processName, pid);
+                    }
+
                     var request = new EvidenceRequest
                     {
                         ProcessId = pid,
@@ -2120,7 +2163,8 @@ namespace NetworkWatchdogService
                         Trigger = trigger,
                         Connections = connections,
                         Threshold = threshold,
-                        DumpMode = _config.Evidence.DumpMode,
+                        DumpMode = effectiveMode,
+                        DumpWithheld = dumpWithheld,
                         BuildMarker = BuildMarker,
                         EvidenceDirectory = dir,
                         RelatedProcesses = relatedDescriptions,
@@ -2174,6 +2218,8 @@ namespace NetworkWatchdogService
                 CaptureEvidenceCommand? cmd = null;
                 try { cmd = JsonSerializer.Deserialize<CaptureEvidenceCommand>(json); } catch { }
                 if (cmd == null || cmd.Pid <= 4) return "ERR:Invalid request.";
+                if (cmd.DumpMode != null && NormalizeDumpMode(cmd.DumpMode) == null)
+                    return "ERR:Invalid dump mode (use Full, Standard or None).";
 
                 Process proc;
                 try { proc = Process.GetProcessById(cmd.Pid); }
@@ -2194,7 +2240,8 @@ namespace NetworkWatchdogService
                     int threshold = ResolveThresholdForProcess(clean).Threshold;
 
                     var pending = await CaptureEvidenceAsync(cmd.Pid, name, svc, exePath, "manual", connections, threshold,
-                        new List<string>(), TimeSpan.FromSeconds(Math.Max(30, _config.Evidence.CaptureTimeoutSeconds)));
+                        new List<string>(), TimeSpan.FromSeconds(Math.Max(30, _config.Evidence.CaptureTimeoutSeconds)),
+                        cmd.DumpMode);
                     if (pending == null) return "ERR:Capture failed - see the service log.";
 
                     var info = await EvidenceCollector.PackageAsync(pending, _logger);
@@ -2202,7 +2249,10 @@ namespace NetworkWatchdogService
 
                     EvidenceCollector.ApplyRetention(_evidenceDirectory, Math.Max(1, _config.Evidence.MaxCases), _logger);
                     SendSyslog(SyslogSeverity.Notice, $"Manual evidence case {info.CaseId} saved.");
-                    return "OK:" + info.CaseId;
+                    // New trays ask for the dump status ("withheld", "Standard", "Full", "None"); older ones get the plain reply.
+                    return cmd.WantDumpStatus
+                        ? "OK:" + info.CaseId + "|" + (info.DumpMode == "Withheld" ? "withheld" : info.DumpMode)
+                        : "OK:" + info.CaseId;
                 }
             }
             catch (Exception ex)

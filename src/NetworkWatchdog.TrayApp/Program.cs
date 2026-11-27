@@ -212,8 +212,8 @@ namespace NetworkWatchdog.TrayApp
         }
 
         /// <summary>Asks the service to capture evidence for a live process now (non-destructive).</summary>
-        public static (ControlResult Result, string Message) CaptureEvidence(int pid)
-            => SendControl("CAPTURE_EVIDENCE:" + JsonSerializer.Serialize(new CaptureEvidenceCommand { Pid = pid }), false);
+        public static (ControlResult Result, string Message) CaptureEvidence(int pid, string? dumpMode = null)
+            => SendControl("CAPTURE_EVIDENCE:" + JsonSerializer.Serialize(new CaptureEvidenceCommand { Pid = pid, DumpMode = dumpMode, WantDumpStatus = true }), false);
 
         /// <summary>Copies a stored evidence case to a destination chosen by the user.</summary>
         public static (ControlResult Result, string Message) ExportEvidence(string caseId, string destinationPath)
@@ -767,8 +767,21 @@ namespace NetworkWatchdog.TrayApp
             IntPtr callbackParam);
 
         private const uint MiniDumpWithFullMemory = 0x00000002;
+        private const uint MiniDumpWithHandleData = 0x00000004;
+        private const uint MiniDumpWithUnloadedModules = 0x00000020;
+        private const uint MiniDumpWithIndirectlyReferencedMemory = 0x00000040;
+        private const uint MiniDumpWithProcessThreadData = 0x00000100;
+        private const uint MiniDumpWithFullMemoryInfo = 0x00000800;
+        private const uint MiniDumpWithThreadInfo = 0x00001000;
 
-        public static async Task GenerateEvidenceBundleAsync(int targetPid, string targetProcessName, string zipDestinationPath)
+        // Same built-in list as the service (H26): no memory dump of browsers and password managers.
+        private static readonly HashSet<string> PrivacySensitiveNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "msedge", "firefox", "brave", "opera", "vivaldi",
+            "KeePass", "KeePassXC", "1Password", "Bitwarden", "LastPass", "Dashlane", "Enpass", "NordPass", "RoboForm"
+        };
+
+        public static async Task GenerateEvidenceBundleAsync(int targetPid, string targetProcessName, string zipDestinationPath, string dumpMode = "Standard")
         {
             await Task.Run(() =>
             {
@@ -860,15 +873,26 @@ namespace NetworkWatchdog.TrayApp
                             $"Mitigation history unavailable: {histError}");
                     }
 
-                    // 5. Memory Dump (DbgHelp.dll)
-                    if (targetPid > 4)
+                    // 5. Memory Dump (DbgHelp.dll): mode chosen by the user; never for browsers and password managers.
+                    bool noDump = string.Equals(dumpMode, "None", StringComparison.OrdinalIgnoreCase);
+                    bool withheld = PrivacySensitiveNames.Contains(Path.GetFileNameWithoutExtension(targetProcessName ?? string.Empty));
+                    if (targetPid > 4 && (noDump || withheld))
+                    {
+                        File.WriteAllText(Path.Combine(tempDir, "05_ProcessMemoryDump_NotIncluded.txt"),
+                            withheld ? "Dump: withheld (privacy-sensitive process)" : "Dump: disabled (DumpMode=None)");
+                    }
+                    else if (targetPid > 4)
                     {
                         try
                         {
+                            uint flags = string.Equals(dumpMode, "Full", StringComparison.OrdinalIgnoreCase)
+                                ? MiniDumpWithFullMemory
+                                : MiniDumpWithHandleData | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
+                                  MiniDumpWithProcessThreadData | MiniDumpWithFullMemoryInfo | MiniDumpWithThreadInfo;
                             using var targetProcess = Process.GetProcessById(targetPid);
                             string dmpPath = Path.Combine(tempDir, "05_ProcessMemoryDump.dmp");
                             using var fs = new FileStream(dmpPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-                            MiniDumpWriteDump(targetProcess.Handle, (uint)targetPid, fs.SafeFileHandle, MiniDumpWithFullMemory, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                            MiniDumpWriteDump(targetProcess.Handle, (uint)targetPid, fs.SafeFileHandle, flags, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                         }
                         catch (Exception ex)
                         {
@@ -1297,11 +1321,8 @@ namespace NetworkWatchdog.TrayApp
                 return;
             }
 
-            var consent = MessageBox.Show(
-                $"This captures evidence for '{targetName}' (PID {targetPid}): socket tables, process and system data, event logs and a MEMORY DUMP of the process.\n\n" +
-                "Process memory can contain passwords, tokens and personal data. Only share the resulting file with people you trust.\n\nContinue?",
-                "Sensitive Data Warning", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (consent != DialogResult.Yes) return;
+            string? dumpMode = AskEvidenceDumpMode(targetName, targetPid);
+            if (dumpMode == null) return;
 
             using var sfd = new SaveFileDialog
             {
@@ -1317,17 +1338,17 @@ namespace NetworkWatchdog.TrayApp
             try
             {
                 SetEvidenceStatus($"Capturing evidence for {targetName} (PID {targetPid}) - this can take up to a few minutes...", Color.DimGray);
-                var capture = await Task.Run(() => Ipc.CaptureEvidence(targetPid));
+                var capture = await Task.Run(() => Ipc.CaptureEvidence(targetPid, dumpMode));
 
                 if (capture.Result == Ipc.ControlResult.NotAuthorized)
                 {
                     if (OfferElevation()) return;
-                    await OfferLocalFallbackAsync(targetPid, targetName, sfd.FileName);
+                    await OfferLocalFallbackAsync(targetPid, targetName, sfd.FileName, dumpMode);
                     return;
                 }
                 if (capture.Result == Ipc.ControlResult.Unsupported)
                 {
-                    await OfferLocalFallbackAsync(targetPid, targetName, sfd.FileName, "The installed service is an older build without evidence support.");
+                    await OfferLocalFallbackAsync(targetPid, targetName, sfd.FileName, dumpMode, "The installed service is an older build without evidence support.");
                     return;
                 }
                 if (capture.Result != Ipc.ControlResult.Ok || !capture.Message.StartsWith("OK:", StringComparison.Ordinal))
@@ -1337,7 +1358,16 @@ namespace NetworkWatchdog.TrayApp
                     return;
                 }
 
+                // New service: "OK:<caseId>|<dump status>"; older service: "OK:<caseId>" (it ignored the dump choice).
                 string caseId = capture.Message.Substring(3);
+                string? dumpStatus = null;
+                int bar = caseId.IndexOf('|');
+                if (bar >= 0) { dumpStatus = caseId.Substring(bar + 1); caseId = caseId.Substring(0, bar); }
+                string dumpNote = string.Empty;
+                if (string.Equals(dumpStatus, "withheld", StringComparison.OrdinalIgnoreCase))
+                    dumpNote = $"\n\nNote: no memory dump was taken, because '{targetName}' is a browser or password manager. The rest of the case is included.";
+                else if (dumpStatus == null)
+                    dumpNote = "\n\nNote: the installed service is an older build and chose the dump mode itself; the choice made here was not applied.";
                 SetEvidenceStatus("Evidence captured. Saving the .zip...", Color.DimGray);
                 var export = await Task.Run(() => Ipc.ExportEvidence(caseId, sfd.FileName));
                 if (export.Result != Ipc.ControlResult.Ok)
@@ -1348,7 +1378,7 @@ namespace NetworkWatchdog.TrayApp
                 }
                 else
                 {
-                    MessageBox.Show($"Evidence bundle saved:\n{sfd.FileName}\n\nSend this single .zip to the vendor's R&D team. It contains a README_FOR_RD.txt explaining every file.",
+                    MessageBox.Show($"Evidence bundle saved:\n{sfd.FileName}\n\nSend this single .zip to the vendor's R&D team. It contains a README_FOR_RD.txt explaining every file." + dumpNote,
                         "Evidence Collected", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     SetEvidenceStatus($"Saved {sfd.FileName}", Color.DimGray);
                 }
@@ -1364,6 +1394,52 @@ namespace NetworkWatchdog.TrayApp
                 _evidenceBusy = false;
                 Cursor = Cursors.Default;
             }
+        }
+
+        /// <summary>
+        /// Asks which kind of memory dump a manual evidence capture should include. Returns "Standard", "Full"
+        /// or "None", or null when the user cancels. Standard is the default button.
+        /// </summary>
+        private string? AskEvidenceDumpMode(string targetName, int targetPid)
+        {
+            using var dlg = new Form
+            {
+                Text = "Sensitive Data Warning",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                ShowInTaskbar = false,
+                AutoScaleMode = AutoScaleMode.Dpi,
+                ClientSize = new Size(540, 372)
+            };
+
+            var lblInfo = new Label
+            {
+                Left = 15, Top = 12, Width = 510, Height = 118,
+                Text = $"This captures evidence for '{targetName}' (PID {targetPid}): connection lists with remote addresses, the process list, " +
+                       "event-log excerpts, the network configuration, the process command line (values after words such as password, token or key are replaced), " +
+                       "the name of the account that owns the process, and optionally a memory dump of the process.\n\n" +
+                       "Process memory can contain passwords, tokens and personal data, even in the Standard dump. Only share the resulting file with people you trust."
+            };
+            var lblChoose = new Label { Left = 15, Top = 136, Width = 510, Height = 20, Text = "Memory dump to include:" };
+            var rbStandard = new RadioButton { Left = 25, Top = 160, Width = 500, Height = 38, Checked = true,
+                Text = "Standard (default): handle table, thread information and referenced memory only; much smaller than Full" };
+            var rbFull = new RadioButton { Left = 25, Top = 202, Width = 500, Height = 38,
+                Text = "Full: all process memory. Only for a vendor request; may contain passwords and personal data" };
+            var rbNone = new RadioButton { Left = 25, Top = 244, Width = 500, Height = 24,
+                Text = "None: no memory dump" };
+            var lblNote = new Label { Left = 15, Top = 276, Width = 510, Height = 40,
+                Text = "For browsers and password managers no memory dump is ever taken; the rest of the case is still created." };
+
+            var btnOk = new Button { Text = "Capture", DialogResult = DialogResult.OK, Left = 335, Top = 328, Width = 90, Height = 30 };
+            var btnCancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Left = 435, Top = 328, Width = 90, Height = 30 };
+            dlg.Controls.AddRange(new Control[] { lblInfo, lblChoose, rbStandard, rbFull, rbNone, lblNote, btnOk, btnCancel });
+            dlg.AcceptButton = btnOk;
+            dlg.CancelButton = btnCancel;
+
+            if (dlg.ShowDialog(this) != DialogResult.OK) return null;
+            return rbFull.Checked ? "Full" : rbNone.Checked ? "None" : "Standard";
         }
 
         private async Task ExportSelectedCaseAsync()
@@ -1413,7 +1489,7 @@ namespace NetworkWatchdog.TrayApp
         }
 
         /// <summary>The limited, user-context collector (v1.8.0), kept ONLY as a fallback when the service cannot capture.</summary>
-        private async Task OfferLocalFallbackAsync(int targetPid, string targetName, string zipPath, string? reason = null)
+        private async Task OfferLocalFallbackAsync(int targetPid, string targetName, string zipPath, string dumpMode, string? reason = null)
         {
             var answer = MessageBox.Show(
                 (reason != null ? reason + "\n\n" : string.Empty) +
@@ -1424,7 +1500,7 @@ namespace NetworkWatchdog.TrayApp
 
             try
             {
-                await EvidenceCollector.GenerateEvidenceBundleAsync(targetPid, targetName, zipPath);
+                await EvidenceCollector.GenerateEvidenceBundleAsync(targetPid, targetName, zipPath, dumpMode);
                 MessageBox.Show($"Limited evidence bundle created:\n{zipPath}", "Evidence Collected", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
@@ -1718,6 +1794,12 @@ namespace NetworkWatchdog.TrayApp
     public class CaptureEvidenceCommand
     {
         public int Pid { get; set; }
+
+        // null = the service uses its configured default; otherwise "Full", "Standard" or "None".
+        public string? DumpMode { get; set; }
+
+        // true = the service replies "OK:<caseId>|<dump status>".
+        public bool WantDumpStatus { get; set; }
     }
 
     public class ExportEvidenceCommand

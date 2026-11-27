@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using NetworkWatchdogService.Models;
 
@@ -21,7 +22,8 @@ public sealed class EvidenceRequest
     public string Trigger { get; set; } = "manual";          // "auto-breach" | "manual"
     public int Connections { get; set; }
     public int Threshold { get; set; }
-    public string DumpMode { get; set; } = "Full";           // Full | Standard | None
+    public string DumpMode { get; set; } = "Standard";       // Full | Standard | None
+    public bool DumpWithheld { get; set; }                   // a dump was due but is withheld (privacy-sensitive process); DumpMode is then "None"
     public string BuildMarker { get; set; } = string.Empty;
     public string EvidenceDirectory { get; set; } = string.Empty;   // must already be ACL-secured
     public List<string> RelatedProcesses { get; set; } = new();
@@ -90,7 +92,7 @@ public static class EvidenceCollector
                 ProcessName = req.ProcessName,
                 Pid = req.ProcessId,
                 Trigger = req.Trigger,
-                DumpMode = req.DumpMode
+                DumpMode = req.DumpWithheld ? "Withheld" : req.DumpMode
             }
         };
         Directory.CreateDirectory(pending.WorkDirectory);
@@ -137,7 +139,12 @@ public static class EvidenceCollector
 
             // The memory dump is the largest and slowest part, so it goes last: if the time
             // budget runs out we still keep everything collected above.
-            if (string.Equals(req.DumpMode, "None", StringComparison.OrdinalIgnoreCase))
+            if (req.DumpWithheld)
+            {
+                // Browsers and password managers: the dump is never taken, the rest of the case is kept.
+                manifest["Dump"] = "withheld (privacy-sensitive process)";
+            }
+            else if (string.Equals(req.DumpMode, "None", StringComparison.OrdinalIgnoreCase))
             {
                 manifest["Dump"] = "disabled (DumpMode=None)";
             }
@@ -312,6 +319,45 @@ public static class EvidenceCollector
         catch (Exception ex) { pending.Warnings.Add($"{name}: {ex.GetType().Name}: {ex.Message}"); }
     }
 
+    // ---- command-line redaction (H26) ----
+    // Values that follow a secret-looking name become [redacted]; user:pass@ in URLs too. Over-redaction is
+    // accepted on purpose: the manifest must not carry credentials.
+    private const string SecretNames = @"(?:password|passwd|pwd|token|secret|api[-_]?key|apikey|key|authorization|auth)";
+    private static readonly TimeSpan RegexBudget = TimeSpan.FromSeconds(1);
+
+    // name=value / name:value  (also --password=x, /pwd:x, ?apikey=x&...)
+    private static readonly Regex AssignedSecretRegex = new(
+        @"(?<name>(?<![\w.-])[\w.-]*?" + SecretNames + @"(?!\w))(?<sep>[ \t]?[=:][ \t]?)(?<val>""[^""]*""|'[^']*'|[^\s&""';]+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexBudget);
+
+    // --password value / /token value  (option must start with - or /, and the value must not be another option)
+    private static readonly Regex SpacedSecretRegex = new(
+        @"(?<name>(?<!\w)[-/]{1,2}[\w.-]*?" + SecretNames + @"(?!\w))(?<sep>\s+)(?![-/])(?<val>""[^""]*""|'[^']*'|[^\s""']+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexBudget);
+
+    private static readonly Regex UrlCredentialRegex = new(
+        @"(?<=://)[^/\s:@]+:[^/\s@]*@", RegexOptions.CultureInvariant, RegexBudget);
+
+    private static readonly Regex BearerRegex = new(
+        @"\bBearer\s+[\w.~+/=-]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexBudget);
+
+    internal static string? RedactCommandLine(string? commandLine)
+    {
+        if (string.IsNullOrEmpty(commandLine)) return commandLine;
+        try
+        {
+            string s = UrlCredentialRegex.Replace(commandLine, "[redacted]@");
+            s = BearerRegex.Replace(s, "Bearer [redacted]");
+            s = AssignedSecretRegex.Replace(s, m => m.Groups["name"].Value + m.Groups["sep"].Value + "[redacted]");
+            s = SpacedSecretRegex.Replace(s, m => m.Groups["name"].Value + m.Groups["sep"].Value + "[redacted]");
+            return s;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return "[command line withheld: redaction timed out]";
+        }
+    }
+
     private static object DescribeTarget(EvidenceRequest req)
     {
         var info = new Dictionary<string, object?>
@@ -357,7 +403,7 @@ public static class EvidenceCollector
             using var s = new ManagementObjectSearcher($"SELECT CommandLine, ParentProcessId, ExecutablePath FROM Win32_Process WHERE ProcessId = {req.ProcessId}");
             foreach (ManagementObject o in s.Get())
             {
-                info["CommandLine"] = o["CommandLine"]?.ToString();
+                info["CommandLine"] = RedactCommandLine(o["CommandLine"]?.ToString());
                 info["ParentPid"] = o["ParentProcessId"];
                 try
                 {
@@ -712,7 +758,8 @@ FILES
   07_ServiceConfig.json             Watchdog thresholds/policy in force at capture time.
   08_KernelAndTcpCounters.txt       Non-paged/paged pool and TCP/UDP counters.
   09_EventLogs.csv                  Recent System/Application errors, Tcpip (port exhaustion) and SCM events.
-  10_ProcessDump.dmp                Process memory dump (if enabled; see DumpMode in the manifest).
+  10_ProcessDump.dmp                Process memory dump (Standard by default; absent when DumpMode is None or when the
+                                    process is a browser or password manager: see 'Dump' in the manifest).
   11_NetworkConfiguration.txt       Dynamic port range, excluded ports, TCP globals, Winsock catalog, TCP statistics, adapters.
   SHA256SUMS.txt                    SHA-256 of every file, to verify integrity after transfer.
 
@@ -722,9 +769,10 @@ ANALYSIS HINTS (WinDbg)
   those are the leaked sockets. Compare their count with 01_TargetTcpConnections.csv.
 
 PRIVACY
-  The dump contains the target process's memory and may contain credentials or personal data.
-  Command lines, adapter addresses and event messages are included as-is. Share only with the
-  vendor/engineers you intend to.
+  A dump contains part (Standard) or all (Full) of the target process's memory and may contain
+  credentials or personal data. In the manifest the command line has values after words such as
+  password, token or key replaced with [redacted]; adapter addresses, remote addresses and event
+  messages are included as-is. Share only with the vendor/engineers you intend to.
 ";
 
     // ====================================================================================

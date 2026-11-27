@@ -42,10 +42,16 @@ public class EvidenceConfig
     /// user opts in from the dashboard or the tray menu. Manual one-click capture works regardless.</summary>
     public bool CaptureBeforeMitigation { get; set; } = false;
 
-    /// <summary>"Full" = full process memory + handle table (what vendor R&amp;D teams ask for),
-    /// "Standard" = handle table + thread info + referenced memory (much smaller),
-    /// "None" = everything except a memory dump.</summary>
-    public string DumpMode { get; set; } = "Full";
+    /// <summary>"Standard" (default) = handle table + thread info + referenced memory (much smaller;
+    /// it still contains part of the process memory, so it is NOT free of personal data),
+    /// "Full" = full process memory + handle table (what vendor R&amp;D teams ask for; may hold
+    /// passwords and personal data), "None" = everything except a memory dump.
+    /// Applies to automatic captures and, unless the dashboard asks for another mode, to manual ones.</summary>
+    public string DumpMode { get; set; } = "Standard";
+
+    /// <summary>Extra process names (without .exe) whose memory dump is always withheld, in addition to
+    /// the built-in list of browsers and password managers. The rest of the case is still created.</summary>
+    public List<string> ExtraDumpDenyNames { get; set; } = new();
 
     /// <summary>How many evidence cases are kept on disk; the oldest are deleted first.</summary>
     public int MaxCases { get; set; } = 5;
@@ -131,6 +137,14 @@ public class EvidenceListPacket
 public class CaptureEvidenceCommand
 {
     public int Pid { get; set; }
+
+    // OPTIONAL. null = use Evidence.DumpMode from the configuration. Otherwise "Full", "Standard" or "None".
+    // An older tray does not send it and keeps working.
+    public string? DumpMode { get; set; }
+
+    // OPTIONAL. true = the reply is "OK:<caseId>|<dump status>" so the dashboard can tell the user that a
+    // dump was withheld. Without it the reply stays "OK:<caseId>" (older trays).
+    public bool WantDumpStatus { get; set; }
 }
 
 public class ExportEvidenceCommand
