@@ -1,6 +1,6 @@
 # Privacy Policy: Network Watchdog
 
-Last updated: 2026-11-03
+Last updated: 2026-11-28
 Publisher: Maksym Polishchuk (GitHub: DiegoUA)
 Contact: https://github.com/DiegoUA/NetworkWatchdog/issues
 Public web copy: https://networkwatchdog.polishchuk.in.ua/privacy/
@@ -22,7 +22,7 @@ On your PC, at the interval you configure (default: every 15 seconds): process n
 
 - **Logs and telemetry:** process names, IDs, socket counts, timestamps and restart events.
 - **Settings:** threshold, whitelist and evidence options.
-- **Evidence cases:** created when you press "Collect Evidence", or automatically before a restart if you switch that option on in Settings. A case is a ZIP with diagnostic files about the affected process (for example process and connection lists) and can include a memory dump of that process. A memory dump can contain anything the process held in memory, including personal data. Keep cases private and review them before sharing. The app keeps at most 5 cases, never uploads them and exports one only when you choose to.
+- **Evidence cases:** created when you press "Collect Evidence", or automatically before a restart if you switch that option on in Settings. A case is a ZIP that holds the connection list with remote addresses, the process and handle lists, Windows event-log excerpts, the network configuration (adapter names, IP and hardware addresses, host name), the computer name and Windows version, the command line, path and parent process of the affected process, the name of the account that owns the process, and optionally a memory dump of that process. A memory dump can contain anything the process held in memory, including personal data. Keep cases private and review them before sharing. The app keeps at most 5 cases, never uploads them and exports one only when you choose to.
 
 ## Optional syslog
 
