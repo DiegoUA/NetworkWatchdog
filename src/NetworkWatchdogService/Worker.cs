@@ -188,7 +188,7 @@ namespace NetworkWatchdogService
         // exposed in telemetry, so you can tell at a glance - from the
         // service's own log or the dashboard itself - whether the process
         // that's actually running matches the source you just built.
-        private const string BuildMarker = "NetworkWatchdog-v1.9.3";
+        private const string BuildMarker = "NetworkWatchdog-v1.9.4";
 
         private readonly WatchdogConfig _config;
 
@@ -370,6 +370,14 @@ namespace NetworkWatchdogService
                             if (ShouldNotify("whitelist:" + procName + ":" + whitelistedService, TimeSpan.FromMinutes(10)))
                                 _logger.LogInformation("PID {pid} ({name}) has {count} connections (threshold {max}) but hosts whitelisted service {service}; not acting.",
                                     proc.Id, procName, currentConnections, threshold, whitelistedService);
+                            continue;
+                        }
+
+                        if (TryGetTerminationRefusalReason(pid, procName, Environment.ProcessId, CountServicesInProcess(pid), isRelatedProcess: false, out string refusalReason))
+                        {
+                            if (ShouldNotify("protected:" + cleanName + ":" + pid, TimeSpan.FromMinutes(10)))
+                                _logger.LogWarning("Refusing to terminate/restart protected process {name} (PID {pid}) despite {count} connections (threshold {max}): {reason}",
+                                    procName, pid, currentConnections, threshold, refusalReason);
                             continue;
                         }
 
@@ -980,8 +988,19 @@ namespace NetworkWatchdogService
                         if (line.StartsWith("UPDATE_CONFIG:"))
                         {
                             string jsonPayload = line.Substring("UPDATE_CONFIG:".Length);
-                            var updateCmd = JsonSerializer.Deserialize<ConfigUpdateCommand>(jsonPayload);
-                            if (updateCmd != null) ApplyConfigUpdate(updateCmd);
+                            ConfigUpdateCommand? updateCmd = null;
+                            try { updateCmd = JsonSerializer.Deserialize<ConfigUpdateCommand>(jsonPayload); }
+                            catch (JsonException)
+                            {
+                                await writer.WriteLineAsync("ERR:Invalid JSON payload.".AsMemory(), token);
+                                return;
+                            }
+                            if (!ValidateConfigUpdateCommand(updateCmd, out string validationError))
+                            {
+                                await writer.WriteLineAsync(("ERR:" + validationError).AsMemory(), token);
+                                return;
+                            }
+                            ApplyConfigUpdate(updateCmd!);
                             await writer.WriteLineAsync("OK".AsMemory(), token);
                         }
                         else if (line.StartsWith("CAPTURE_EVIDENCE:"))
@@ -996,6 +1015,10 @@ namespace NetworkWatchdogService
                             cts.CancelAfter(TimeSpan.FromMinutes(10));      // large dumps can take a while to copy
                             string reply = HandleExportEvidenceCommand(server, line.Substring("EXPORT_EVIDENCE:".Length));
                             await writer.WriteLineAsync(reply.AsMemory(), token);
+                        }
+                        else
+                        {
+                            await writer.WriteLineAsync("ERR:Unknown command.".AsMemory(), token);
                         }
                     }
                 }
@@ -1085,6 +1108,32 @@ namespace NetworkWatchdogService
             return packet;
         }
 
+        internal static bool ValidateConfigUpdateCommand(ConfigUpdateCommand? cmd, out string error)
+        {
+            error = string.Empty;
+            if (cmd == null)
+            {
+                error = "Invalid request.";
+                return false;
+            }
+            if (cmd.NewGlobalThreshold.HasValue && (cmd.NewGlobalThreshold.Value < 200 || cmd.NewGlobalThreshold.Value > 10000))
+            {
+                error = "Global threshold must be between 200 and 10000.";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(cmd.AddWhitelist) && !TryNormalizeWhitelistEntry(cmd.AddWhitelist, out _))
+            {
+                error = "Invalid whitelist entry.";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(cmd.RemoveWhitelist) && !TryNormalizeWhitelistEntry(cmd.RemoveWhitelist, out _))
+            {
+                error = "Invalid whitelist entry.";
+                return false;
+            }
+            return true;
+        }
+
         private void ApplyConfigUpdate(ConfigUpdateCommand cmd)
         {
             bool whitelistChanged = false;
@@ -1097,7 +1146,7 @@ namespace NetworkWatchdogService
 
             if (!string.IsNullOrWhiteSpace(cmd.AddWhitelist))
             {
-                if (TryNormalizeWhitelistEntry(cmd.AddWhitelist, out string entry) && _whitelist.TryAdd(entry, 1))
+                if (_whitelist.Count < MaxWhitelistEntries && TryNormalizeWhitelistEntry(cmd.AddWhitelist, out string entry) && _whitelist.TryAdd(entry, 1))
                 {
                     whitelistChanged = true;
                     _logger.LogInformation("IPC: Added {name} to whitelist.", entry);
@@ -1138,13 +1187,22 @@ namespace NetworkWatchdogService
         private const int MaxWhitelistEntries = 10_000;
         private const int MaxWhitelistEntryLength = 260;
 
-        private static bool TryNormalizeWhitelistEntry(string? raw, out string entry)
+        internal static bool TryNormalizeWhitelistEntry(string? raw, out string entry)
         {
             entry = string.Empty;
             if (string.IsNullOrWhiteSpace(raw)) return false;
 
-            string normalized = Path.GetFileNameWithoutExtension(raw.Trim());
-            if (string.IsNullOrWhiteSpace(normalized) || normalized.Length > MaxWhitelistEntryLength) return false;
+            string trimmed = raw.Trim();
+            if (trimmed.Contains('\\') || trimmed.Contains('/') || trimmed.Contains("..")) return false;
+            foreach (char c in trimmed)
+            {
+                if (char.IsControl(c)) return false;
+            }
+            if (trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+
+            string normalized = Path.GetFileNameWithoutExtension(trimmed);
+            if (string.IsNullOrWhiteSpace(normalized) || normalized == "." || normalized == ".." || normalized.Length > MaxWhitelistEntryLength)
+                return false;
 
             entry = normalized;
             return true;
@@ -1756,13 +1814,61 @@ namespace NetworkWatchdogService
 
         private sealed record RelatedProcess(int Pid, DateTime StartTime, string Name, string? ServiceName, string Reason);
 
-        // Never terminated as a "related" process, whatever discovers it (shared service hosts
-        // such as svchost would take unrelated services down with them).
+        // Critical system, security, and self processes that must never be terminated or restarted.
+        // Shared service hosts (svchost) are handled separately by TryGetTerminationRefusalReason:
+        // never killed as related processes, and never killed when hosting more than one service.
         private static readonly HashSet<string> NeverTerminateNames = new(StringComparer.OrdinalIgnoreCase)
         {
             "system", "idle", "registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "lsaiso",
-            "svchost", "fontdrvhost", "dwm", "explorer", "memory compression", "secure system"
+            "fontdrvhost", "dwm", "explorer", "memory compression", "secure system", "networkwatchdogservice"
         };
+
+        internal static bool TryGetTerminationRefusalReason(
+            int pid,
+            string? processName,
+            int selfPid,
+            int hostedServiceCount,
+            bool isRelatedProcess,
+            out string reason)
+        {
+            if (pid <= 4)
+            {
+                reason = $"PID {pid} is a kernel/system PID (<= 4).";
+                return true;
+            }
+            if (pid == selfPid)
+            {
+                reason = $"PID {pid} is the service's own process.";
+                return true;
+            }
+
+            string clean = string.IsNullOrWhiteSpace(processName)
+                ? string.Empty
+                : Path.GetFileNameWithoutExtension(processName.Trim());
+
+            if (!string.IsNullOrEmpty(clean) && NeverTerminateNames.Contains(clean))
+            {
+                reason = $"'{clean}' is in the protected critical-process list.";
+                return true;
+            }
+
+            bool isSvchost = clean.Equals("svchost", StringComparison.OrdinalIgnoreCase);
+            if (isRelatedProcess && isSvchost)
+            {
+                reason = "svchost is never terminated as a related process.";
+                return true;
+            }
+            if (hostedServiceCount > 1 || (isSvchost && hostedServiceCount < 0))
+            {
+                reason = isSvchost && hostedServiceCount < 0
+                    ? "svchost service count could not be verified (treating as shared host)."
+                    : $"process hosts {hostedServiceCount} services (shared host).";
+                return true;
+            }
+
+            reason = string.Empty;
+            return false;
+        }
 
         // Never dumped on request: credential / kernel-critical processes.
         private static readonly HashSet<string> NeverDumpNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1778,6 +1884,13 @@ namespace NetworkWatchdogService
                 if (!TryVerifySamePid(processId, expectedStartTime, out Process? proc))
                 {
                     _logger.LogInformation("PID {pid} no longer matches the process that triggered the restart; skipping.", processId);
+                    return;
+                }
+
+                if (TryGetTerminationRefusalReason(processId, fallbackServiceName, Environment.ProcessId, CountServicesInProcess(processId), isRelatedProcess: false, out string initialRefusal))
+                {
+                    _logger.LogWarning("Refusing to terminate/restart {name} (PID {pid}): {reason}", fallbackServiceName, processId, initialRefusal);
+                    proc?.Dispose();
                     return;
                 }
 
@@ -1826,7 +1939,14 @@ namespace NetworkWatchdogService
                 //    either way. (Previously this case returned early and left the service stopped.)
                 if (TryVerifySamePid(processId, expectedStartTime, out _))
                 {
-                    ExecuteSafeCommand("taskkill.exe", new[] { "/F", "/T", "/PID", processId.ToString() });
+                    if (TryGetTerminationRefusalReason(processId, fallbackServiceName, Environment.ProcessId, CountServicesInProcess(processId), isRelatedProcess: false, out string killRefusal))
+                    {
+                        _logger.LogWarning("Refusing taskkill on {name} (PID {pid}): {reason}", fallbackServiceName, processId, killRefusal);
+                    }
+                    else
+                    {
+                        ExecuteSafeCommand("taskkill.exe", new[] { "/F", "/T", "/PID", processId.ToString() });
+                    }
                 }
                 else
                 {
@@ -1845,9 +1965,9 @@ namespace NetworkWatchdogService
                         if (!TryVerifySamePid(r.Pid, r.StartTime, out Process? rp)) continue;
                         using (rp)
                         {
-                            if (CountServicesInProcess(r.Pid) > 1)
+                            if (TryGetTerminationRefusalReason(r.Pid, r.Name, Environment.ProcessId, CountServicesInProcess(r.Pid), isRelatedProcess: true, out string relRefusal))
                             {
-                                _logger.LogInformation("Not terminating {name} (PID {pid}): the process hosts several services.", r.Name, r.Pid);
+                                _logger.LogWarning("Refusing to terminate related {name} (PID {pid}): {reason}", r.Name, r.Pid, relRefusal);
                                 continue;
                             }
                             _logger.LogWarning("Terminating {name} (PID {pid}): {reason} of {target} (PID {targetPid}).",
@@ -1933,7 +2053,7 @@ namespace NetworkWatchdogService
                     using var p = Process.GetProcessById(pid);
                     string name = p.ProcessName;
                     string clean = Path.GetFileNameWithoutExtension(name);
-                    if (NeverTerminateNames.Contains(clean)) return;
+                    if (TryGetTerminationRefusalReason(pid, name, Environment.ProcessId, hostedServiceCount: 0, isRelatedProcess: true, out _)) return;
                     if (_whitelist.ContainsKey(clean) || _whitelist.ContainsKey(name)) return;
 
                     string? svc = serviceName;
@@ -2023,7 +2143,7 @@ namespace NetworkWatchdogService
                 using var searcher = new ManagementObjectSearcher($"SELECT Name FROM Win32_Service WHERE ProcessId = {pid}");
                 return searcher.Get().Count;
             }
-            catch { return 1; }
+            catch { return -1; }
         }
 
         // -------------------------------------------------------------------------------------
@@ -2152,6 +2272,9 @@ namespace NetworkWatchdogService
                 _logger.LogInformation("Evidence case {case} finished with {n} warning(s); see 00_Manifest.json.", info.CaseId, pending.Warnings.Count);
         }
 
+        internal static bool IsSameProcessStartTime(DateTime actualStartTime, DateTime expectedStartTime)
+            => actualStartTime.ToUniversalTime() == expectedStartTime.ToUniversalTime();
+
         /// <summary>CAPTURE_EVIDENCE:{"Pid":123} (admin control pipe). Non-destructive: the process keeps running.</summary>
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         private async Task<string> HandleCaptureEvidenceCommandAsync(string json)
@@ -2163,6 +2286,7 @@ namespace NetworkWatchdogService
                 CaptureEvidenceCommand? cmd = null;
                 try { cmd = JsonSerializer.Deserialize<CaptureEvidenceCommand>(json); } catch { }
                 if (cmd == null || cmd.Pid <= 4) return "ERR:Invalid request.";
+                if (cmd.Pid == Environment.ProcessId) return "ERR:Refusing to capture the service's own process.";
 
                 Process proc;
                 try { proc = Process.GetProcessById(cmd.Pid); }
@@ -2170,9 +2294,34 @@ namespace NetworkWatchdogService
 
                 using (proc)
                 {
+                    DateTime actualStartTime = proc.StartTime;
+                    if (cmd.ExpectedStartTimeUtc.HasValue)
+                    {
+                        if (!IsSameProcessStartTime(actualStartTime, cmd.ExpectedStartTimeUtc.Value))
+                        {
+                            _logger.LogWarning("CAPTURE_EVIDENCE aborted for PID {pid}: process start time changed (expected {expected:o}, actual {actual:o}).",
+                                cmd.Pid, cmd.ExpectedStartTimeUtc.Value.ToUniversalTime(), actualStartTime.ToUniversalTime());
+                            return "ERR:Process start time changed (PID reused); aborting capture.";
+                        }
+                    }
+                    else if (_pidStartTimes.TryGetValue(cmd.Pid, out DateTime trackedStartTime)
+                             && !IsSameProcessStartTime(actualStartTime, trackedStartTime))
+                    {
+                        _logger.LogWarning("CAPTURE_EVIDENCE aborted for PID {pid}: process start time changed from tracked start time (expected {expected:o}, actual {actual:o}).",
+                            cmd.Pid, trackedStartTime.ToUniversalTime(), actualStartTime.ToUniversalTime());
+                        return "ERR:Process start time changed (PID reused); aborting capture.";
+                    }
+
                     string name = proc.ProcessName;
                     string clean = Path.GetFileNameWithoutExtension(name);
                     if (NeverDumpNames.Contains(clean)) return $"ERR:Refusing to capture a protected system process ({clean}).";
+
+                    if (!TryVerifySamePid(cmd.Pid, actualStartTime, out Process? reverified))
+                    {
+                        _logger.LogWarning("CAPTURE_EVIDENCE aborted for PID {pid}: process exited or PID was reused before capture.", cmd.Pid);
+                        return "ERR:Process exited or PID was reused before capture; aborting.";
+                    }
+                    reverified?.Dispose();
 
                     string? exePath = null;
                     try { exePath = proc.MainModule?.FileName; } catch { }
@@ -2201,6 +2350,54 @@ namespace NetworkWatchdogService
             }
         }
 
+        internal static bool ValidateExportDestinationPath(string? rawPath, out string fullPath, out string error)
+        {
+            fullPath = string.Empty;
+            error = string.Empty;
+            if (string.IsNullOrWhiteSpace(rawPath) || rawPath.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+            {
+                error = "Invalid destination path.";
+                return false;
+            }
+            if (rawPath.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                error = "UNC and device paths are not allowed.";
+                return false;
+            }
+            if (!Path.IsPathFullyQualified(rawPath))
+            {
+                error = "The destination must be an absolute local .zip file path.";
+                return false;
+            }
+
+            string[] segments = rawPath.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Any(s => s == ".."))
+            {
+                error = "Path traversal segments ('..') are not allowed.";
+                return false;
+            }
+
+            try { fullPath = Path.GetFullPath(rawPath); }
+            catch
+            {
+                error = "Invalid destination path.";
+                return false;
+            }
+
+            if (fullPath.StartsWith(@"\\", StringComparison.Ordinal)
+                || fullPath.Length < 7
+                || !char.IsLetter(fullPath[0])
+                || fullPath[1] != ':'
+                || fullPath[2] != '\\'
+                || !fullPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "The destination must be a local .zip file path.";
+                return false;
+            }
+
+            return true;
+        }
+
         /// <summary>
         /// EXPORT_EVIDENCE:{"CaseId":"...","DestinationPath":"C:\\...\\x.zip"} (admin control pipe).
         /// The case file is opened here, as SYSTEM, but the DESTINATION is written while impersonating the
@@ -2218,11 +2415,8 @@ namespace NetworkWatchdogService
                 string? zip = EvidenceCollector.FindCaseZip(_evidenceDirectory, cmd.CaseId);
                 if (zip == null) return "ERR:Evidence case not found.";
 
-                string dest;
-                try { dest = Path.GetFullPath(cmd.DestinationPath ?? string.Empty); }
-                catch { return "ERR:Invalid destination path."; }
-                if (!dest.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || dest.StartsWith(@"\\", StringComparison.Ordinal))
-                    return "ERR:The destination must be a local .zip file path.";
+                if (!ValidateExportDestinationPath(cmd.DestinationPath, out string dest, out string pathError))
+                    return "ERR:" + pathError;
 
                 using var source = new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.Read);
                 string? error = null;
@@ -2232,7 +2426,8 @@ namespace NetworkWatchdogService
                     {
                         string? destDir = Path.GetDirectoryName(dest);
                         if (string.IsNullOrEmpty(destDir) || !Directory.Exists(destDir)) { error = "The destination folder does not exist."; return; }
-                        using var target = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None);
+                        if (File.Exists(dest)) { error = "The destination file already exists."; return; }
+                        using var target = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                         source.CopyTo(target);
                         target.Flush();
                     }

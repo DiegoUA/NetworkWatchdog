@@ -212,8 +212,8 @@ namespace NetworkWatchdog.TrayApp
         }
 
         /// <summary>Asks the service to capture evidence for a live process now (non-destructive).</summary>
-        public static (ControlResult Result, string Message) CaptureEvidence(int pid)
-            => SendControl("CAPTURE_EVIDENCE:" + JsonSerializer.Serialize(new CaptureEvidenceCommand { Pid = pid }), false);
+        public static (ControlResult Result, string Message) CaptureEvidence(int pid, DateTime? expectedStartTimeUtc = null)
+            => SendControl("CAPTURE_EVIDENCE:" + JsonSerializer.Serialize(new CaptureEvidenceCommand { Pid = pid, ExpectedStartTimeUtc = expectedStartTimeUtc }), false);
 
         /// <summary>Copies a stored evidence case to a destination chosen by the user.</summary>
         public static (ControlResult Result, string Message) ExportEvidence(string caseId, string destinationPath)
@@ -1312,12 +1312,20 @@ namespace NetworkWatchdog.TrayApp
             };
             if (sfd.ShowDialog() != DialogResult.OK) return;
 
+            DateTime? expectedStartTimeUtc = null;
+            try
+            {
+                using var targetProc = System.Diagnostics.Process.GetProcessById(targetPid);
+                expectedStartTimeUtc = targetProc.StartTime.ToUniversalTime();
+            }
+            catch { }
+
             _evidenceBusy = true;
             Cursor = Cursors.WaitCursor;
             try
             {
                 SetEvidenceStatus($"Capturing evidence for {targetName} (PID {targetPid}) - this can take up to a few minutes...", Color.DimGray);
-                var capture = await Task.Run(() => Ipc.CaptureEvidence(targetPid));
+                var capture = await Task.Run(() => Ipc.CaptureEvidence(targetPid, expectedStartTimeUtc));
 
                 if (capture.Result == Ipc.ControlResult.NotAuthorized)
                 {
@@ -1718,6 +1726,7 @@ namespace NetworkWatchdog.TrayApp
     public class CaptureEvidenceCommand
     {
         public int Pid { get; set; }
+        public DateTime? ExpectedStartTimeUtc { get; set; }
     }
 
     public class ExportEvidenceCommand

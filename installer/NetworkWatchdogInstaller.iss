@@ -1,6 +1,6 @@
 [Setup]
 AppName=Network Watchdog Service
-AppVersion=1.9.3
+AppVersion=1.9.4
 AppPublisher=Network Watchdog
 DefaultDirName={autopf}\NetworkWatchdog
 ArchitecturesInstallIn64BitMode=x64

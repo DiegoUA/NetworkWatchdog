@@ -131,6 +131,7 @@ public class EvidenceListPacket
 public class CaptureEvidenceCommand
 {
     public int Pid { get; set; }
+    public DateTime? ExpectedStartTimeUtc { get; set; }
 }
 
 public class ExportEvidenceCommand
