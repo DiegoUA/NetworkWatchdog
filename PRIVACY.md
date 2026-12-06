@@ -1,6 +1,6 @@
 # Privacy Policy: Network Watchdog
 
-Last updated: 2026-12-06
+Last updated: 2026-12-07
 Publisher: Maksym Polishchuk (GitHub: DiegoUA)
 Contact: https://github.com/DiegoUA/NetworkWatchdog/issues
 
@@ -33,6 +33,8 @@ The background service (`NetworkWatchdogService`) runs as `LocalSystem` so it ca
 ## Optional syslog
 
 Off by default. If you enter a server address and switch it on, the app sends short UDP messages (process name, process ID, socket count, alert text) to that server. You choose the destination. Neither Microsoft nor the publisher receives anything.
+
+Update check (GitHub installer build only). If you use the standalone installer from GitHub instead of the Microsoft Store version, the tray app contacts GitHub (api.github.com) to read the latest release information 5 seconds after startup, every 24 hours, and when you click Check for Updates. The request is a standard HTTPS GET with the User-Agent NetworkWatchdog-AutoUpdater/1.0 and contains no personal, device or monitoring data; as with any web request, GitHub receives your IP address. This check cannot be switched off in version 1.9.4. Nothing is downloaded or installed unless you click Yes on the prompt.
 
 ## Sharing
 
