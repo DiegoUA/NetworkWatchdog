@@ -137,7 +137,6 @@ public class EvidenceListPacket
 public class CaptureEvidenceCommand
 {
     public int Pid { get; set; }
-
     // OPTIONAL. null = use Evidence.DumpMode from the configuration. Otherwise "Full", "Standard" or "None".
     // An older tray does not send it and keeps working.
     public string? DumpMode { get; set; }
@@ -145,6 +144,8 @@ public class CaptureEvidenceCommand
     // OPTIONAL. true = the reply is "OK:<caseId>|<dump status>" so the dashboard can tell the user that a
     // dump was withheld. Without it the reply stays "OK:<caseId>" (older trays).
     public bool WantDumpStatus { get; set; }
+
+    public DateTime? ExpectedStartTimeUtc { get; set; }
 }
 
 public class ExportEvidenceCommand
