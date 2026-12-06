@@ -798,22 +798,28 @@ namespace NetworkWatchdogService
         }
 
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-        private async Task StartTelemetryPipeServerAsync(CancellationToken stoppingToken)
+        internal static PipeSecurity BuildPipeSecurity(
+            System.Security.Principal.WellKnownSidType allowedCallerSid,
+            System.Security.Principal.SecurityIdentifier? serviceSid)
         {
-            _logger.LogInformation("Initializing Telemetry IPC Server: \\\\.\\pipe\\NetworkWatchdogTelemetry");
-
             var pipeSecurity = new PipeSecurity();
             pipeSecurity.SetAccessRuleProtection(true, false);
 
-            var sidAuth = new System.Security.Principal.SecurityIdentifier(
-                System.Security.Principal.WellKnownSidType.AuthenticatedUserSid, null);
-
+            // Explicit Deny for NETWORK (S-1-5-2) must be first: a remote administrator carries
+            // both NETWORK and BuiltinAdministrators, so Deny overrides Allow.
+            var sidNetwork = new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.NetworkSid, null);
             pipeSecurity.AddAccessRule(new PipeAccessRule(
-                sidAuth,
+                sidNetwork,
+                PipeAccessRights.FullControl,
+                System.Security.AccessControl.AccessControlType.Deny));
+
+            var sidCaller = new System.Security.Principal.SecurityIdentifier(allowedCallerSid, null);
+            pipeSecurity.AddAccessRule(new PipeAccessRule(
+                sidCaller,
                 PipeAccessRights.ReadWrite,
                 System.Security.AccessControl.AccessControlType.Allow));
 
-            var serviceSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
             if (serviceSid != null)
             {
                 pipeSecurity.AddAccessRule(new PipeAccessRule(
@@ -822,13 +828,54 @@ namespace NetworkWatchdogService
                     System.Security.AccessControl.AccessControlType.Allow));
             }
 
+            return pipeSecurity;
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        internal static NamedPipeServerStream? TryCreateFirstPipeInstance(
+            string pipeName,
+            PipeSecurity pipeSecurity,
+            ILogger logger)
+        {
+            try
+            {
+                return NamedPipeServerStreamAcl.Create(
+                    pipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
+                    inBufferSize: 4096,
+                    outBufferSize: 4096,
+                    pipeSecurity);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
+            {
+                logger.LogError(ex, "Failed to create first instance of pipe \\\\.\\pipe\\{pipeName} (possible name squatting); failing closed and not serving this pipe.", pipeName);
+                return null;
+            }
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private async Task StartTelemetryPipeServerAsync(CancellationToken stoppingToken)
+        {
+            const string pipeName = "NetworkWatchdogTelemetry";
+            _logger.LogInformation("Initializing Telemetry IPC Server: \\\\.\\pipe\\{pipeName}", pipeName);
+
+            var serviceSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+            var pipeSecurity = BuildPipeSecurity(
+                System.Security.Principal.WellKnownSidType.AuthenticatedUserSid,
+                serviceSid);
+
+            NamedPipeServerStream? server = TryCreateFirstPipeInstance(pipeName, pipeSecurity, _logger);
+            if (server == null) return;
+
             while (!stoppingToken.IsCancellationRequested)
             {
-                NamedPipeServerStream? server = null;
                 try
                 {
-                    server = NamedPipeServerStreamAcl.Create(
-                        "NetworkWatchdogTelemetry",
+                    server ??= NamedPipeServerStreamAcl.Create(
+                        pipeName,
                         PipeDirection.InOut,
                         NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte,
@@ -840,7 +887,7 @@ namespace NetworkWatchdogService
                     await server.WaitForConnectionAsync(stoppingToken);
 
                     var connectedServer = server;
-                    server = null; 
+                    server = null;
                     _ = Task.Run(() => HandleTelemetryClientAsync(connectedServer, stoppingToken), stoppingToken);
                 }
                 catch (OperationCanceledException)
@@ -855,6 +902,7 @@ namespace NetworkWatchdogService
                 finally
                 {
                     server?.Dispose();
+                    server = null;
                 }
             }
         }
@@ -862,35 +910,23 @@ namespace NetworkWatchdogService
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         private async Task StartControlPipeServerAsync(CancellationToken stoppingToken)
         {
-            _logger.LogInformation("Initializing Admin Control IPC Server: \\\\.\\pipe\\NetworkWatchdogControl");
-
-            var pipeSecurity = new PipeSecurity();
-            pipeSecurity.SetAccessRuleProtection(true, false);
-
-            var sidAdmin = new System.Security.Principal.SecurityIdentifier(
-                System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
-
-            pipeSecurity.AddAccessRule(new PipeAccessRule(
-                sidAdmin,
-                PipeAccessRights.ReadWrite,
-                System.Security.AccessControl.AccessControlType.Allow));
+            const string pipeName = "NetworkWatchdogControl";
+            _logger.LogInformation("Initializing Admin Control IPC Server: \\\\.\\pipe\\{pipeName}", pipeName);
 
             var serviceSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
-            if (serviceSid != null)
-            {
-                pipeSecurity.AddAccessRule(new PipeAccessRule(
-                    serviceSid,
-                    PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
-                    System.Security.AccessControl.AccessControlType.Allow));
-            }
+            var pipeSecurity = BuildPipeSecurity(
+                System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid,
+                serviceSid);
+
+            NamedPipeServerStream? server = TryCreateFirstPipeInstance(pipeName, pipeSecurity, _logger);
+            if (server == null) return;
 
             while (!stoppingToken.IsCancellationRequested)
             {
-                NamedPipeServerStream? server = null;
                 try
                 {
-                    server = NamedPipeServerStreamAcl.Create(
-                        "NetworkWatchdogControl",
+                    server ??= NamedPipeServerStreamAcl.Create(
+                        pipeName,
                         PipeDirection.InOut,
                         NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte,
@@ -902,7 +938,7 @@ namespace NetworkWatchdogService
                     await server.WaitForConnectionAsync(stoppingToken);
 
                     var connectedServer = server;
-                    server = null; 
+                    server = null;
                     _ = Task.Run(() => HandleControlClientAsync(connectedServer, stoppingToken), stoppingToken);
                 }
                 catch (OperationCanceledException)
@@ -917,6 +953,7 @@ namespace NetworkWatchdogService
                 finally
                 {
                     server?.Dispose();
+                    server = null;
                 }
             }
         }

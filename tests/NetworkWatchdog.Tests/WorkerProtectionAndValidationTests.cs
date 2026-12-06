@@ -1,3 +1,7 @@
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.Extensions.Logging.Abstractions;
 using NetworkWatchdogService;
 using NetworkWatchdogService.Models;
 
@@ -119,5 +123,50 @@ public class WorkerProtectionAndValidationTests
         bool valid = Worker.ValidateExportDestinationPath(path, out _, out _);
 
         Assert.Equal(expectedValid, valid);
+    }
+
+    [Theory]
+    [InlineData(WellKnownSidType.AuthenticatedUserSid)]
+    [InlineData(WellKnownSidType.BuiltinAdministratorsSid)]
+    public void BuildPipeSecurity_DeniesNetworkSidFirst_AndAllowsExactSids(WellKnownSidType expectedCallerSid)
+    {
+        var serviceSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        var sec = Worker.BuildPipeSecurity(expectedCallerSid, serviceSid);
+
+        Assert.True(sec.AreAccessRulesProtected);
+        var rules = sec.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+            .Cast<PipeAccessRule>()
+            .ToList();
+
+        Assert.Equal(3, rules.Count);
+
+        var networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
+        Assert.Equal(AccessControlType.Deny, rules[0].AccessControlType);
+        Assert.Equal(networkSid, rules[0].IdentityReference);
+
+        var callerSid = new SecurityIdentifier(expectedCallerSid, null);
+        var allowRules = rules.Skip(1).ToList();
+        Assert.All(allowRules, r => Assert.Equal(AccessControlType.Allow, r.AccessControlType));
+        Assert.Equal(
+            new HashSet<SecurityIdentifier> { callerSid, serviceSid },
+            allowRules.Select(r => (SecurityIdentifier)r.IdentityReference).ToHashSet());
+
+        var callerRule = allowRules.Single(r => r.IdentityReference.Equals(callerSid));
+        Assert.True(callerRule.PipeAccessRights.HasFlag(PipeAccessRights.ReadWrite));
+
+        var serviceRule = allowRules.Single(r => r.IdentityReference.Equals(serviceSid));
+        Assert.True(serviceRule.PipeAccessRights.HasFlag(PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance));
+    }
+
+    [Fact]
+    public void TryCreateFirstPipeInstance_FailsClosedWhenPipeNameAlreadyHeld()
+    {
+        string pipeName = "NetworkWatchdog_Test_" + Guid.NewGuid().ToString("N");
+        var sec = Worker.BuildPipeSecurity(WellKnownSidType.BuiltinAdministratorsSid, serviceSid: null);
+
+        using var squatter = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1);
+        var second = Worker.TryCreateFirstPipeInstance(pipeName, sec, NullLogger.Instance);
+
+        Assert.Null(second);
     }
 }
