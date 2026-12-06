@@ -15,7 +15,7 @@ Partner Center > Apps and games > New product > MSIX or PWA app > reserve "Netwo
 2. `.\packaging\store\Build-StorePackage.ps1 -SignForLocalTest`
 3. `Add-AppxPackage -Path .\out\store\NetworkWatchdog_<version>.0_x64_LOCALTEST.msix`
 4. Check: `Get-Service NetworkWatchdogService` is Running; Start menu entry "Network Watchdog" opens the tray; the dashboard lists processes and the footer shows the build; run as administrator, add a whitelist entry, Save, restart the service, entry is still there; `C:\ProgramData\NetworkWatchdogService` exists with files; Collect Evidence produces a case.
-5. Remove: `Get-AppxPackage NetworkWatchdogLocalTest | Remove-AppxPackage`; the service is gone.
+5. Remove: `Get-AppxPackage NetworkWatchdogLocalTest | Remove-AppxPackage`; the service registration is removed by Windows (`C:\ProgramData\NetworkWatchdogService` remains until deleted manually).
 
 ## 3. Certification kit
 `& "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe" test -appxpackagepath .\out\store\NetworkWatchdog_<version>.0_x64.msix -reportoutputpath .\out\store\wack.xml`

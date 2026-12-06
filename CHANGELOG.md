@@ -4,6 +4,23 @@ All notable changes to NetworkWatchdog are documented here. The project continue
 
 ---
 
+## [1.9.4] - 2026-12-06
+
+> Hotfix **1.9.4**: critical-process and shared-host protection in the main restart loop, PID-reuse verification for manual evidence capture, IPC input validation, and privacy/Store documentation alignment. The version fields in both csproj files and `AppVersion` in the installer script are set to 1.9.4.
+
+### Fixed
+
+- **Critical-process and shared-host protection in the main loop (service)**: `NeverTerminateNames` was previously checked only for related processes. One shared check (`TryGetTerminationRefusalReason`) now protects every termination/restart path (main breach loop, `RestartLeakingServiceAsync`, and `DiscoverRelatedProcesses`): kernel/system PIDs (`<= 4`), the service's own PID and process name, critical Windows processes, `svchost` as a related process, and any host process carrying more than one service (or whose service count cannot be verified for `svchost`) are refused and logged with the reason.
+- **PID-reuse verification for manual `CAPTURE_EVIDENCE` (service & tray)**: `CaptureEvidenceCommand` now carries an optional `ExpectedStartTimeUtc` from the tray dashboard, and `HandleCaptureEvidenceCommandAsync` verifies the process start time (and tracked `_pidStartTimes` / pre-capture re-verification) before capturing, aborting with a logged warning if the PID was reused.
+- **IPC input validation (service)**: `UPDATE_CONFIG:` now catches invalid JSON and rejects out-of-range thresholds (`< 200` or `> 10000`) or invalid/path-like whitelist entries with `ERR:`, and enforces `MaxWhitelistEntries` (10,000); `EXPORT_EVIDENCE:` now rejects relative paths, `..` traversal segments, device/UNC paths, and existing destination files (`FileMode.CreateNew` instead of overwriting); unknown Control pipe commands return `ERR:Unknown command.`.
+
+### Changed
+
+- **Privacy policy and Store notes**: updated `PRIVACY.md` to disclose LocalSystem privileges, elevated actions (service restart, process termination, memory dumps, ETW), administrator-only control actions, what the read-only Telemetry pipe exposes, and `%ProgramData%\NetworkWatchdogService` retention after uninstall; aligned `packaging/store/LISTING_en-US.md`, `CERTIFICATION_NOTES.md`, and `STORE_SUBMISSION.md` with 1.9.4.
+- `BuildMarker` reads `NetworkWatchdog-v1.9.4`.
+
+---
+
 ## [1.9.3] - 2026-11-19
 
 > Hotfix **1.9.3**: the threshold number box on the Settings & Whitelist tab. The version fields in both csproj files are set to 1.9.3.

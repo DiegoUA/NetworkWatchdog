@@ -23,10 +23,10 @@ WHAT IT DOES
 - No account, no ads, no telemetry. Nothing is sent anywhere unless you set up syslog alerts.
 
 GOOD TO KNOW
-- The service runs as Local System so it can see every process. For control actions, run the dashboard as administrator (right-click, Run as administrator).
-- When a process exceeds the threshold, the app can restart or end it. Add apps you never want touched to the whitelist.
+- The service runs as Local System so it can see every process and perform recovery actions (service restarts, process termination, memory dumps, ETW monitoring). For control actions, run the dashboard as administrator (right-click, Run as administrator).
+- Critical Windows processes and shared service hosts (multiple services in one svchost) are protected from termination. Add any other apps you never want touched to the whitelist.
 - Network Watchdog is a diagnostic and recovery tool. It is not an antivirus or a firewall and does not inspect network traffic.
-- Evidence cases can contain a memory dump of the affected process. They stay on your PC until you export them.
+- Evidence cases can contain a memory dump of the affected process. They stay on your PC in %ProgramData%\NetworkWatchdogService until you export or delete them (not removed automatically on uninstall).
 
 Source available: https://github.com/DiegoUA/NetworkWatchdog
 
